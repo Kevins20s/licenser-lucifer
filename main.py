@@ -20,8 +20,11 @@ DISCORD_OWNER_IDS = {
     if value.strip()
 }
 client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-licenses = client[DATABASE_NAME].licenses
+database = client[DATABASE_NAME]
+licenses = database.licenses
+username_licenses = database.username_licenses
 licenses.create_index("key_hash", unique=True)
+username_licenses.create_index("username_norm", unique=True)
 bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
 
@@ -41,30 +44,72 @@ def revoke_license(key: str) -> bool:
     return result.matched_count > 0
 
 
+def normalize_username(username: str) -> str:
+    normalized = username.strip().casefold()
+    if not normalized:
+        raise HTTPException(status_code=422, detail="Username cannot be empty")
+    return normalized
+
+
+def activate_username(username: str) -> bool:
+    display_name = username.strip()
+    normalized = normalize_username(display_name)
+    existing = username_licenses.find_one({"username_norm": normalized})
+    username_licenses.update_one(
+        {"username_norm": normalized},
+        {"$set": {"username": display_name, "active": True}},
+        upsert=True,
+    )
+    return existing is None
+
+
+def revoke_username(username: str) -> bool:
+    normalized = normalize_username(username)
+    result = username_licenses.update_one(
+        {"username_norm": normalized, "active": True},
+        {"$set": {"active": False}},
+    )
+    return result.matched_count > 0
+
+
 def is_discord_owner(interaction: discord.Interaction) -> bool:
     return interaction.user.id in DISCORD_OWNER_IDS
 
 
-@tree.command(name="activate", description="Create a buyer license")
-@app_commands.describe(buyer="Buyer name or identifier")
-async def activate_command(interaction: discord.Interaction, buyer: str):
+@tree.command(name="activate", description="Activate one Lucifer account username")
+@app_commands.describe(username="Lucifer account username to allow")
+async def activate_command(interaction: discord.Interaction, username: str):
     if not is_discord_owner(interaction):
         await interaction.response.send_message("Owner only.", ephemeral=True)
         return
-    key = create_license(buyer)
-    await interaction.response.send_message(f"License for **{buyer}**: {key}", ephemeral=True)
+    try:
+        was_new = activate_username(username)
+    except HTTPException as error:
+        await interaction.response.send_message(error.detail, ephemeral=True)
+        return
+    state = "activated" if was_new else "already active"
+    await interaction.response.send_message(
+        f"Username **{username.strip()}** is {state}.", ephemeral=True
+    )
 
 
-@tree.command(name="revoke", description="Revoke a buyer license")
-@app_commands.describe(license_key="The complete license key")
-async def revoke_command(interaction: discord.Interaction, license_key: str):
+@tree.command(name="revoke", description="Revoke one Lucifer account username")
+@app_commands.describe(username="Lucifer account username to block")
+async def revoke_command(interaction: discord.Interaction, username: str):
     if not is_discord_owner(interaction):
         await interaction.response.send_message("Owner only.", ephemeral=True)
         return
-    if not revoke_license(license_key):
-        await interaction.response.send_message("License not found.", ephemeral=True)
+    try:
+        revoked = revoke_username(username)
+    except HTTPException as error:
+        await interaction.response.send_message(error.detail, ephemeral=True)
         return
-    await interaction.response.send_message("License revoked.", ephemeral=True)
+    if not revoked:
+        await interaction.response.send_message("Active username not found.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"License for **{username.strip()}** revoked.", ephemeral=True
+    )
 
 
 @bot.event
@@ -87,7 +132,7 @@ async def lifespan(_: FastAPI):
         client.close()
 
 
-app = FastAPI(title="Lucifer License API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Lucifer License API", version="2.0.0", lifespan=lifespan)
 
 
 def owner_only(x_owner_key: str | None = Header(default=None)):
@@ -97,6 +142,10 @@ def owner_only(x_owner_key: str | None = Header(default=None)):
 
 class Activation(BaseModel):
     buyer: str = Field(min_length=1, max_length=100)
+
+
+class UsernameLicense(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
 
 
 class Validation(BaseModel):
@@ -111,18 +160,31 @@ def health():
 
 
 @app.post("/owner/activate", dependencies=[Depends(owner_only)])
-def activate(data: Activation):
-    key = create_license(data.buyer)
-    return {"buyer": data.buyer, "license_key": key}
+def owner_activate(data: UsernameLicense):
+    was_new = activate_username(data.username)
+    return {
+        "status": "activated" if was_new else "already_active",
+        "username": data.username.strip(),
+    }
 
 
-@app.post("/owner/revoke/{key}", dependencies=[Depends(owner_only)])
-def revoke(key: str):
-    if not revoke_license(key):
-        raise HTTPException(status_code=404, detail="License not found")
-    return {"status": "revoked"}
+@app.post("/owner/revoke/{username}", dependencies=[Depends(owner_only)])
+def owner_revoke(username: str):
+    if not revoke_username(username):
+        raise HTTPException(status_code=404, detail="Active username not found")
+    return {"status": "revoked", "username": username}
 
 
+@app.post("/validate-user")
+def validate_user(data: UsernameLicense):
+    normalized = normalize_username(data.username)
+    record = username_licenses.find_one({"username_norm": normalized, "active": True})
+    if not record:
+        raise HTTPException(status_code=401, detail="Username is not licensed")
+    return {"valid": True, "username": record["username"]}
+
+
+# Keep the previous key endpoint available for existing integrations.
 @app.post("/validate")
 def validate(data: Validation):
     record = licenses.find_one({"key_hash": digest(data.key)})
@@ -134,3 +196,16 @@ def validate(data: Validation):
     if record.get("username") != data.username:
         raise HTTPException(status_code=403, detail="License is bound to another username")
     return {"valid": True, "buyer": record["buyer"], "username": record["username"]}
+
+
+@app.post("/owner/activate-key", dependencies=[Depends(owner_only)])
+def owner_activate_key(data: Activation):
+    key = create_license(data.buyer)
+    return {"buyer": data.buyer, "license_key": key}
+
+
+@app.post("/owner/revoke-key/{key}", dependencies=[Depends(owner_only)])
+def owner_revoke_key(key: str):
+    if not revoke_license(key):
+        raise HTTPException(status_code=404, detail="License not found")
+    return {"status": "revoked"}
