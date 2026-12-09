@@ -1,8 +1,11 @@
+import asyncio
 import hashlib
 import os
 import secrets
 from contextlib import asynccontextmanager
 
+import discord
+from discord import app_commands
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
@@ -10,16 +13,78 @@ from pymongo import MongoClient
 MONGO_URI = os.environ["MONGODB_URI"]
 DATABASE_NAME = os.getenv("DATABASE_NAME", "lucifer_license")
 OWNER_API_KEY = os.environ["OWNER_API_KEY"]
+DISCORD_BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
+DISCORD_OWNER_IDS = {
+    int(value.strip())
+    for value in os.environ["DISCORD_OWNER_IDS"].split(",")
+    if value.strip()
+}
 client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
 licenses = client[DATABASE_NAME].licenses
 licenses.create_index("key_hash", unique=True)
+bot = discord.Client(intents=discord.Intents.default())
+tree = app_commands.CommandTree(bot)
+
+
+def digest(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def create_license(buyer: str) -> str:
+    key = "LUC-" + secrets.token_urlsafe(32)
+    licenses.insert_one({"key_hash": digest(key), "buyer": buyer, "active": True, "username": None})
+    return key
+
+
+def revoke_license(key: str) -> bool:
+    result = licenses.update_one({"key_hash": digest(key)}, {"$set": {"active": False}})
+    return result.matched_count > 0
+
+
+def is_discord_owner(interaction: discord.Interaction) -> bool:
+    return interaction.user.id in DISCORD_OWNER_IDS
+
+
+@tree.command(name="activate", description="Create a buyer license")
+@app_commands.describe(buyer="Buyer name or identifier")
+async def activate_command(interaction: discord.Interaction, buyer: str):
+    if not is_discord_owner(interaction):
+        await interaction.response.send_message("Owner only.", ephemeral=True)
+        return
+    key = create_license(buyer)
+    await interaction.response.send_message(f"License for **{buyer}**: {key}", ephemeral=True)
+
+
+@tree.command(name="revoke", description="Revoke a buyer license")
+@app_commands.describe(license_key="The complete license key")
+async def revoke_command(interaction: discord.Interaction, license_key: str):
+    if not is_discord_owner(interaction):
+        await interaction.response.send_message("Owner only.", ephemeral=True)
+        return
+    if not revoke_license(license_key):
+        await interaction.response.send_message("License not found.", ephemeral=True)
+        return
+    await interaction.response.send_message("License revoked.", ephemeral=True)
+
+
+@bot.event
+async def on_ready():
+    await tree.sync()
+    print(f"Discord bot ready as {bot.user}")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     client.admin.command("ping")
-    yield
-    client.close()
+    bot_task = asyncio.create_task(bot.start(DISCORD_BOT_TOKEN))
+    try:
+        yield
+    finally:
+        await bot.close()
+        if not bot_task.done():
+            bot_task.cancel()
+        await asyncio.gather(bot_task, return_exceptions=True)
+        client.close()
 
 
 app = FastAPI(title="Lucifer License API", version="1.0.0", lifespan=lifespan)
@@ -39,10 +104,6 @@ class Validation(BaseModel):
     username: str = Field(min_length=1, max_length=100)
 
 
-def digest(key: str) -> str:
-    return hashlib.sha256(key.encode()).hexdigest()
-
-
 @app.get("/health")
 def health():
     client.admin.command("ping")
@@ -51,15 +112,13 @@ def health():
 
 @app.post("/owner/activate", dependencies=[Depends(owner_only)])
 def activate(data: Activation):
-    key = "LUC-" + secrets.token_urlsafe(32)
-    licenses.insert_one({"key_hash": digest(key), "buyer": data.buyer, "active": True, "username": None})
+    key = create_license(data.buyer)
     return {"buyer": data.buyer, "license_key": key}
 
 
 @app.post("/owner/revoke/{key}", dependencies=[Depends(owner_only)])
 def revoke(key: str):
-    result = licenses.update_one({"key_hash": digest(key)}, {"$set": {"active": False}})
-    if result.matched_count == 0:
+    if not revoke_license(key):
         raise HTTPException(status_code=404, detail="License not found")
     return {"status": "revoked"}
 
