@@ -60,7 +60,7 @@ def activate_username(username: str) -> bool:
         {"$set": {"username": display_name, "active": True}},
         upsert=True,
     )
-    return existing is None
+    return existing is None or not existing.get("active", False)
 
 
 def revoke_username(username: str) -> bool:
@@ -110,6 +110,18 @@ async def revoke_command(interaction: discord.Interaction, username: str):
     await interaction.response.send_message(
         f"License for **{username.strip()}** revoked.", ephemeral=True
     )
+
+
+@tree.command(name="revoke-key", description="Revoke a legacy license key")
+@app_commands.describe(license_key="The complete license key")
+async def revoke_key_command(interaction: discord.Interaction, license_key: str):
+    if not is_discord_owner(interaction):
+        await interaction.response.send_message("Owner only.", ephemeral=True)
+        return
+    if not revoke_license(license_key):
+        await interaction.response.send_message("License not found.", ephemeral=True)
+        return
+    await interaction.response.send_message("Legacy key revoked.", ephemeral=True)
 
 
 @bot.event
