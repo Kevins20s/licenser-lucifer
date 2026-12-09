@@ -14,7 +14,7 @@ The earlier key-based endpoint remains available for compatibility. New scripts 
 
 ## Lucifer Lua client check
 
-Place a check like this before the protected script body. Keep buyer-editable settings above it if you want the config to remain readable; encrypt the protected body separately.
+Add the check in the original source after the buyer-editable config and before the soilfarm logic. Include the check inside the encrypted payload with the protected logic, so it is not left as editable plaintext. Leave only the config outside encryption.
 
 ~~~lua
 local licenseHttp = HttpClient.new()
